@@ -5,7 +5,7 @@ Tags:              custom field, meta field, ACF, block, ACF field
 Requires PHP:      8.0
 Requires at least: 6.9
 Tested up to:      7.1
-Stable tag:        1.6.1
+Stable tag:        1.6.2
 License:           GPL-3.0
 License URI:       https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -418,6 +418,11 @@ If you don't want to sanitize the content at all, use this hook `apply_filters( 
 4. Enable `Show in REST API` ACF setting
 
 == Changelog ==
+
+= 1.6.2 =
+*Release Date - 21 October 2026*
+
+* Added - Support for displaying all text-based REST fields for posts, terms, and users.
 
 = 1.6.1 =
 *Release Date - 12 October 2026*

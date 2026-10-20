@@ -18,6 +18,13 @@ if ( ! class_exists( RestFields::class ) ) :
 	 */
 	class RestFields extends CoreComponent {
 		/**
+		 * Whether a REST field request is currently being processed.
+		 *
+		 * @var bool
+		 */
+		private static $is_fetching_rest_fields = false;
+
+		/**
 		 * Array of public object types
 		 */
 		protected $object_types = [];
@@ -41,6 +48,28 @@ if ( ! class_exists( RestFields::class ) ) :
 
 			// Get core post meta field values.
 			add_filter( '_meta_field_block_get_field_value', [ $this, 'get_core_post_meta_field_value' ], 10, 5 );
+
+			// Flush cached REST field values when their source objects change.
+			add_action( 'clean_post_cache', [ $this, 'flush_post_rest_field_cache' ], 10, 1 );
+			add_action( 'clean_term_cache', [ $this, 'flush_term_rest_field_cache' ], 10, 1 );
+			add_action( 'clean_user_cache', [ $this, 'flush_user_rest_field_cache' ], 10, 1 );
+
+			// Metadata can be the source of custom REST field values.
+			foreach ( [ 'post', 'term', 'user' ] as $object_type ) {
+				foreach ( [ 'added', 'updated', 'deleted' ] as $action ) {
+					add_action(
+						"{$action}_{$object_type}_meta",
+						function ( $meta_id, $object_id ) use ( $object_type ) {
+							$this->flush_rest_field_cache( $object_type, $object_id );
+						},
+						10,
+						2
+					);
+				}
+			}
+
+			// Allow custom REST field integrations to flush externally sourced values.
+			add_action( 'meta_field_block_flush_rest_field_cache', [ $this, 'flush_rest_field_cache' ], 10, 2 );
 		}
 
 		/**
@@ -175,11 +204,187 @@ if ( ! class_exists( RestFields::class ) ) :
 		 * @return string
 		 */
 		public function get_core_post_meta_field_value( $content, $field_name, $object_id, $object_type, $attributes ) {
-			if ( 'title' === $field_name && 'rest_field' === ( $attributes['fieldType'] ?? '' ) ) {
-				$content = get_the_title( $object_id );
+			if ( 'rest_field' === ( $attributes['fieldType'] ?? '' ) ) {
+				if ( 'title' === $field_name ) {
+					$content = get_the_title( $object_id );
+				} else {
+					$content = $this->get_rest_field_value( $content, $field_name, $object_id, $object_type );
+				}
 			}
 
 			return $content;
+		}
+
+		/**
+		 * Get a text-based REST field value.
+		 *
+		 * @param mixed  $content     Block value.
+		 * @param string $field_name  Field name.
+		 * @param int    $object_id   Object ID.
+		 * @param string $object_type Object type.
+		 * @return mixed
+		 */
+		private function get_rest_field_value( $content, $field_name, $object_id, $object_type ) {
+			$route_data = $this->get_rest_route_data( $object_id, $object_type );
+			if ( empty( $route_data ) ) {
+				return $content;
+			}
+
+			$cache_key = $this->get_rest_field_cache_key( $object_type, $object_id );
+			$values    = wp_cache_get( $cache_key, 'mfb' );
+
+			if ( false === $values ) {
+				$values = $this->request_text_rest_fields( $route_data['route'] );
+				if ( false === $values ) {
+					return $content;
+				}
+
+				wp_cache_set( $cache_key, $values, 'mfb' );
+			}
+
+			return isset( $values[ $field_name ] ) ? $values[ $field_name ] : $content;
+		}
+
+		/**
+		 * Flush cached REST field values for an object.
+		 *
+		 * Can also be called with:
+		 * do_action( 'meta_field_block_flush_rest_field_cache', $object_type, $object_id );
+		 *
+		 * @param string $object_type Object type: post, term, or user.
+		 * @param int    $object_id   Object ID.
+		 * @return void
+		 */
+		public function flush_rest_field_cache( $object_type, $object_id ) {
+			if ( ! in_array( $object_type, [ 'post', 'term', 'user' ], true ) || ! $object_id ) {
+				return;
+			}
+
+			wp_cache_delete( $this->get_rest_field_cache_key( $object_type, $object_id ), 'mfb' );
+		}
+
+		/**
+		 * Flush cached post REST field values.
+		 *
+		 * @param int $post_id Post ID.
+		 * @return void
+		 */
+		public function flush_post_rest_field_cache( $post_id ) {
+			$this->flush_rest_field_cache( 'post', $post_id );
+		}
+
+		/**
+		 * Flush cached term REST field values.
+		 *
+		 * @param int|array $term_ids Term ID or IDs.
+		 * @return void
+		 */
+		public function flush_term_rest_field_cache( $term_ids ) {
+			foreach ( (array) $term_ids as $term_id ) {
+				$this->flush_rest_field_cache( 'term', $term_id );
+			}
+		}
+
+		/**
+		 * Flush cached user REST field values.
+		 *
+		 * @param int $user_id User ID.
+		 * @return void
+		 */
+		public function flush_user_rest_field_cache( $user_id ) {
+			$this->flush_rest_field_cache( 'user', $user_id );
+		}
+
+		/**
+		 * Get the cache key for an object's REST field values.
+		 *
+		 * @param string $object_type Object type.
+		 * @param int    $object_id   Object ID.
+		 * @return string
+		 */
+		private function get_rest_field_cache_key( $object_type, $object_id ) {
+			return 'rest_field_values_' . $object_type . '_' . $object_id;
+		}
+
+		/**
+		 * Request and extract text-based REST field values.
+		 *
+		 * @param string $route      REST route.
+		 * @return array|false
+		 */
+		private function request_text_rest_fields( $route ) {
+			if ( self::$is_fetching_rest_fields ) {
+				return false;
+			}
+
+			self::$is_fetching_rest_fields = true;
+
+			try {
+				$request = new \WP_REST_Request( 'GET', $route );
+				$request->set_param( 'context', 'view' );
+				$response = rest_do_request( $request );
+
+				if ( is_wp_error( $response ) || ! $response instanceof \WP_REST_Response || $response->get_status() >= 400 ) {
+					return false;
+				}
+
+				$data   = rest_get_server()->response_to_data( $response, false );
+				$values = [];
+
+				foreach ( $data as $name => $value ) {
+					if ( is_scalar( $value ) ) {
+						$values[ $name ] = (string) $value;
+					}
+				}
+
+				return $values;
+			} finally {
+				self::$is_fetching_rest_fields = false;
+			}
+		}
+
+		/**
+		 * Get the REST route and registered type for an object.
+		 *
+		 * @param int    $object_id   Object ID.
+		 * @param string $object_type Object type.
+		 * @return array
+		 */
+		private function get_rest_route_data( $object_id, $object_type ) {
+			if ( 'post' === $object_type && function_exists( 'rest_get_route_for_post' ) ) {
+				$post = get_post( $object_id );
+				if ( $post ) {
+					$route = rest_get_route_for_post( $post );
+					if ( $route ) {
+						return [
+							'route'       => $route,
+							'object_type' => 'post',
+						];
+					}
+				}
+			} elseif ( 'term' === $object_type && function_exists( 'rest_get_route_for_term' ) ) {
+				$term = get_term( $object_id );
+				if ( $term && ! is_wp_error( $term ) ) {
+					$route = rest_get_route_for_term( $term );
+					if ( $route ) {
+						return [
+							'route'       => $route,
+							'object_type' => 'term',
+							'taxonomy'    => $term->taxonomy,
+						];
+					}
+				}
+			} elseif ( 'user' === $object_type ) {
+				$user = get_userdata( $object_id );
+				if ( $user ) {
+					return [
+						'route'       => '/wp/v2/users/' . $user->ID,
+						'object_type' => 'user',
+					];
+				}
+			}
+
+			return [];
 		}
 	}
 endif;

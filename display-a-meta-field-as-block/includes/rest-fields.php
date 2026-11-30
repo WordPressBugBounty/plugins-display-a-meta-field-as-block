@@ -206,9 +206,14 @@ if ( ! class_exists( RestFields::class ) ) :
 		public function get_core_post_meta_field_value( $content, $field_name, $object_id, $object_type, $attributes ) {
 			if ( 'rest_field' === ( $attributes['fieldType'] ?? '' ) ) {
 				if ( 'title' === $field_name ) {
-					$content = get_the_title( $object_id );
+					// The core title field is read from the post itself, so it
+					// needs no REST request.
+					$content = $this->get_core_title_value( $object_id, $object_type );
 				} else {
-					$content = $this->get_rest_field_value( $content, $field_name, $object_id, $object_type );
+					// The value of a REST field is the value of the REST response.
+					// It never falls back to the raw meta value, which would bypass
+					// the visibility rules of the REST API.
+					$content = $this->get_rest_field_value( $field_name, $object_id, $object_type );
 				}
 			}
 
@@ -216,33 +221,103 @@ if ( ! class_exists( RestFields::class ) ) :
 		}
 
 		/**
+		 * Get the title of a post.
+		 *
+		 * The title is read from the post itself, so it needs no REST request.
+		 * It is a public value: it is readable when the post is publicly
+		 * viewable or when the requester is allowed to edit it.
+		 *
+		 * @param int    $object_id   Object ID.
+		 * @param string $object_type Object type.
+		 * @return string
+		 */
+		private function get_core_title_value( $object_id, $object_type ) {
+			if ( 'post' !== $object_type ) {
+				return '';
+			}
+
+			$post = get_post( $object_id );
+			if ( ! $post ) {
+				return '';
+			}
+
+			// The title of a post that is not publicly viewable is only
+			// readable for a user who can edit the post.
+			if ( ! is_post_publicly_viewable( $object_id ) && ! current_user_can( 'edit_post', $object_id ) ) {
+				return '';
+			}
+
+			return get_the_title( $object_id );
+		}
+
+		/**
 		 * Get a text-based REST field value.
 		 *
-		 * @param mixed  $content     Block value.
 		 * @param string $field_name  Field name.
 		 * @param int    $object_id   Object ID.
 		 * @param string $object_type Object type.
-		 * @return mixed
+		 * @return string
 		 */
-		private function get_rest_field_value( $content, $field_name, $object_id, $object_type ) {
+		private function get_rest_field_value( $field_name, $object_id, $object_type ) {
 			$route_data = $this->get_rest_route_data( $object_id, $object_type );
 			if ( empty( $route_data ) ) {
-				return $content;
+				return '';
 			}
 
+			// The REST response depends on the permissions of the requester.
+			// The values are only cached when every requester gets the same
+			// response, otherwise the values of a privileged user are served to
+			// an anonymous visitor.
+			$is_cacheable = $this->is_publicly_readable( $object_type, $object_id );
+
 			$cache_key = $this->get_rest_field_cache_key( $object_type, $object_id );
-			$values    = wp_cache_get( $cache_key, 'mfb' );
+			$values    = $is_cacheable ? wp_cache_get( $cache_key, 'mfb' ) : false;
 
 			if ( false === $values ) {
 				$values = $this->request_text_rest_fields( $route_data['route'] );
 				if ( false === $values ) {
-					return $content;
+					return '';
 				}
 
-				wp_cache_set( $cache_key, $values, 'mfb' );
+				if ( $is_cacheable ) {
+					wp_cache_set( $cache_key, $values, 'mfb' );
+				}
 			}
 
-			return isset( $values[ $field_name ] ) ? $values[ $field_name ] : $content;
+			return isset( $values[ $field_name ] ) ? $values[ $field_name ] : '';
+		}
+
+		/**
+		 * Check whether every requester gets the same REST response
+		 *
+		 * The REST response depends on the permissions of the requester: an
+		 * anonymous visitor gets an error for a private object, a privileged
+		 * user gets the values. The values of such an object must not be
+		 * cached, the values of a privileged user would be served to an
+		 * anonymous visitor.
+		 *
+		 * @param string $object_type Object type.
+		 * @param int    $object_id   Object id.
+		 * @return boolean
+		 */
+		private function is_publicly_readable( $object_type, $object_id ) {
+			if ( 'post' === $object_type ) {
+				return (bool) is_post_publicly_viewable( $object_id );
+			}
+
+			if ( 'term' === $object_type ) {
+				$term = get_term( $object_id );
+				if ( ! $term || is_wp_error( $term ) ) {
+					return false;
+				}
+
+				$taxonomy = get_taxonomy( $term->taxonomy );
+
+				return $taxonomy && ! empty( $taxonomy->publicly_queryable );
+			}
+
+			// The response for a user depends on the requester.
+			return false;
 		}
 
 		/**

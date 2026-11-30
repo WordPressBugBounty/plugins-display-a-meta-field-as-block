@@ -38,17 +38,20 @@ if ( ! function_exists( __NAMESPACE__ . '\meta_field_block_get_block_markup' ) )
 			return $content;
 		}
 
+		// Build allowed html tags.
+		$allowed_html_tags = meta_field_block_get_allowed_html_tags();
+
 		if ( '' === trim( $content ) ) {
 			// Hide the block.
 			if ( $attributes['hideEmpty'] ?? false ) {
 				return '';
 			}
 
-			$content = $attributes['emptyMessage'] ?? '';
+			// The empty message is a block attribute, so it has to be
+			// sanitized before it is rendered. The KSES pass below is
+			// skipped for a shortcode-shaped field name.
+			$content = wp_kses( $attributes['emptyMessage'] ?? '', $allowed_html_tags );
 		}
-
-		// Build allowed html tags.
-		$allowed_html_tags = meta_field_block_get_allowed_html_tags();
 
 		// Get field type.
 		$field_type = $attributes['fieldType'] ?? '';
@@ -56,8 +59,10 @@ if ( ! function_exists( __NAMESPACE__ . '\meta_field_block_get_block_markup' ) )
 		// Get field name.
 		$field_name = $attributes['fieldName'] ?? '';
 
-		// Don't filter shortcode.
-		$is_shortcode = 'dynamic' === $field_type && '[' === substr( $field_name, 0, 1 ) && ']' === substr( $field_name, -1 );
+		// Don't filter shortcode. The `dynamic` field type runs the field
+		// name as a shortcode, the output of the shortcode comes from the
+		// plugin that registers it and it is trusted.
+		$is_shortcode = 'dynamic' === $field_type && meta_field_block_is_shortcode_field_name( $field_name );
 		if ( apply_filters( 'meta_field_block_kses_content', ! $is_shortcode, $attributes, $block, $post_id, $object_type, $content ) ) {
 			// Escape content.
 			$content = wp_kses( $content, $allowed_html_tags );
@@ -97,6 +102,52 @@ if ( ! function_exists( __NAMESPACE__ . '\meta_field_block_get_block_markup' ) )
 		}
 
 		return meta_field_block_get_block_wrapper( $content, $attributes, $block, $post_id, $object_type, [ 'class' => $classes ] );
+	}
+endif;
+
+if ( ! function_exists( __NAMESPACE__ . '\meta_field_block_is_shortcode_field_name' ) ) :
+	/**
+	 * Check whether a field name is in the shortcode format
+	 *
+	 * A field name like `[my_shortcode]` or `[my_shortcode id="1"]` is
+	 * handled as a shortcode by the `dynamic` field type.
+	 *
+	 * @param  mixed $field_name Field name.
+	 *
+	 * @return boolean Returns true when the field name is in the shortcode
+	 *                 format.
+	 */
+	function meta_field_block_is_shortcode_field_name( $field_name ) {
+		return is_string( $field_name )
+			&& '' !== $field_name
+			&& '[' === substr( $field_name, 0, 1 )
+			&& ']' === substr( $field_name, -1 );
+	}
+endif;
+
+if ( ! function_exists( __NAMESPACE__ . '\meta_field_block_is_valid_field_type' ) ) :
+	/**
+	 * Check whether the field type is valid for the given meta type.
+	 *
+	 * The `option` field type reads a WordPress option (setting). It is only
+	 * valid with the `option` meta type. With any other meta type, the block
+	 * would read an arbitrary object meta value instead of a setting.
+	 *
+	 * @param  array $attributes Block attributes.
+	 *
+	 * @return boolean Returns true when the field type can be used.
+	 */
+	function meta_field_block_is_valid_field_type( $attributes ) {
+		$field_type = $attributes['fieldType'] ?? '';
+		$meta_type  = $attributes['metaType'] ?? '';
+
+		// The other field types read an object, so they are always valid.
+		if ( 'option' !== $field_type ) {
+			return true;
+		}
+
+		// The option field type requires the option meta type.
+		return 'option' === $meta_type;
 	}
 endif;
 
@@ -204,6 +255,42 @@ if ( ! function_exists( __NAMESPACE__ . '\meta_field_block_get_block_wrapper' ) 
 		$tag_name        = in_array( $attributes['tagName'] ?? '', $valid_tag_names, true ) ? $attributes['tagName'] : 'div';
 
 		return sprintf( '<%3$s %1$s>%2$s</%3$s>', $wrapper_attributes, $content, $tag_name );
+	}
+endif;
+
+if ( ! function_exists( __NAMESPACE__ . '\meta_field_block_sanitize_rest_value' ) ) :
+	/**
+	 * Sanitize a value for a REST response.
+	 *
+	 * The value of a field is not trusted: it may contain markup. The value
+	 * is sanitized with the allowed html tags of the plugin, the way the
+	 * content of a block is sanitized on the front end.
+	 *
+	 * A value without markup is not changed: the KSES pass normalizes the
+	 * entities of the value, so a url with a query string would be broken.
+	 *
+	 * @param mixed $value The value to sanitize.
+	 *
+	 * @return mixed Returns the sanitized value.
+	 */
+	function meta_field_block_sanitize_rest_value( $value ) {
+		if ( is_string( $value ) ) {
+			// A value without markup cannot break out of an attribute or of
+			// a tag, so it is not sanitized.
+			if ( false === strpos( $value, '<' ) ) {
+				return $value;
+			}
+
+			return wp_kses( $value, meta_field_block_get_allowed_html_tags() );
+		}
+
+		if ( is_array( $value ) ) {
+			foreach ( $value as $key => $item ) {
+				$value[ $key ] = meta_field_block_sanitize_rest_value( $item );
+			}
+		}
+
+		return $value;
 	}
 endif;
 
@@ -382,7 +469,6 @@ if ( ! function_exists( __NAMESPACE__ . '\meta_field_block_get_allowed_html_tags
 		// Allow displaying iframe.
 		$allowed_html_tags['iframe'] = [
 			'src'             => true,
-			'srcdoc'          => true,
 			'id'              => true,
 			'name'            => true,
 			'width'           => true,

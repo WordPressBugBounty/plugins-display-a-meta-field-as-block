@@ -4,8 +4,8 @@ Donate link:       https://metafieldblock.com/pro?utm_source=wp.org&utm_campaign
 Tags:              custom field, meta field, ACF, block, ACF field
 Requires PHP:      8.0
 Requires at least: 6.9
-Tested up to:      7.1
-Stable tag:        1.6.2
+Tested up to:      7.2
+Stable tag:        1.6.3
 License:           GPL-3.0
 License URI:       https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -418,6 +418,19 @@ If you don't want to sanitize the content at all, use this hook `apply_filters( 
 4. Enable `Show in REST API` ACF setting
 
 == Changelog ==
+
+= 1.6.3 =
+*Release Date - 30 November 2026*
+
+* Security - Hardened access control and sanitized output for fields, REST routes, settings, bindings, caches, buttons, embeds, overlays, and carousel icons.
+* Changed  - Unknown ACF field names no longer fall back to raw post meta.
+* Changed  - Restricted the option field type to the option meta type.
+* Changed  - ACF and Meta Box user and settings fields now render empty for visitors without the matching read capability or REST exposure.
+* Changed  - The object types REST route only returns public post types and taxonomies.
+* Fixed    - Applied the ACF REST API switch and field filters to the mfb_acf REST field.
+* Fixed    - Removed hidden Meta Box fields from REST and collection responses.
+* Fixed    - Read rest_field values from the REST response and cached only values every requester can read.
+* Fixed    - (MFB Pro) Allowed users who can edit a post to see its title in block bindings.
 
 = 1.6.2 =
 *Release Date - 21 October 2026*

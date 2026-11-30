@@ -33,6 +33,9 @@ if ( ! class_exists( ACFFields::class ) ) :
 			// Get block content.
 			add_filter( '_meta_field_block_get_block_content_by_provider', [ $this, 'get_block_content' ], 10, 7 );
 
+			// Tell the access control which ACF fields are exposed to the REST API.
+			add_filter( 'meta_field_block_is_rest_visible', [ $this, 'is_rest_visible_field' ], 10, 5 );
+
 			// Register custom rest fields.
 			add_action( 'rest_api_init', [ $this, 'register_rest_field' ], 20 );
 
@@ -77,11 +80,154 @@ if ( ! class_exists( ACFFields::class ) ) :
 		}
 
 		/**
+		 * Check whether the ACF field is exposed to the REST API
+		 *
+		 * The field group and the field type both have to have `show_in_rest`.
+		 * This is the same rule as the ACF REST API: only the fields of the
+		 * field groups that apply to the object are exposed.
+		 *
+		 * @param mixed      $visible     The current answer.
+		 * @param string     $object_type Object type.
+		 * @param string     $field_name  Field name.
+		 * @param int|string $object_id   Object id.
+		 * @param array      $attributes  Block attributes.
+		 * @return boolean
+		 */
+		public function is_rest_visible_field( $visible, $object_type, $field_name, $object_id, $attributes ) {
+			// Only the ACF field type is handled here.
+			if ( 'acf' !== ( $attributes['fieldType'] ?? '' ) || ! function_exists( 'acf_get_field_groups' ) ) {
+				return $visible;
+			}
+
+			// Get the field groups that apply to the object.
+			$field_groups = $this->get_field_groups_for_object( $object_id, $object_type );
+
+			foreach ( $field_groups as $field_group ) {
+				// The field group has to be exposed to the REST API.
+				if ( empty( $field_group['show_in_rest'] ) ) {
+					continue;
+				}
+
+				// Get the fields of the group.
+				foreach ( acf_get_fields( $field_group ) as $field ) {
+					if ( ( $field['name'] ?? '' ) !== $field_name ) {
+						continue;
+					}
+
+					// The field type has to be exposed to the REST API.
+					$field_type = acf_get_field_type( $field['type'] ?? '' );
+					if ( $field_type && ! empty( $field_type->show_in_rest ) ) {
+						return true;
+					}
+				}
+			}
+
+			// An unknown field name, or a field that is not exposed to the REST
+			// API, is never readable. The provider reads the raw meta value
+			// of an unknown field name.
+			return false;
+		}
+
+		/**
+		 * Get the field groups that apply to the object
+		 *
+		 * @param int|string $object_id   Object id.
+		 * @param string     $object_type Object type.
+		 * @return array
+		 */
+		private function get_field_groups_for_object( $object_id, $object_type ) {
+			switch ( $object_type ) {
+				case 'term':
+					$term = get_term( $object_id );
+					if ( ! $term || is_wp_error( $term ) ) {
+						return [];
+					}
+
+					$args = [ 'taxonomy' => $term->taxonomy ];
+					break;
+
+				case 'user':
+					$args = [ 'user_id' => $object_id ];
+					break;
+
+				case 'option':
+				case 'setting':
+					// A setting field is a field of an options page. The
+					// field groups that expose a setting field to the REST
+					// API are the setting groups.
+					return $this->get_rest_enabled_setting_groups();
+
+				case 'post':
+				default:
+					$args = [ 'post_id' => $object_id ];
+					break;
+			}
+
+			return acf_get_field_groups( $args );
+		}
+
+		/**
+		 * Get the field groups that expose a setting field to the REST API
+		 *
+		 * A setting field is a field of an options page. The field group has
+		 * to be active and exposed to the REST API. This is the rule of the
+		 * `mfb/v1/getSettingFields` endpoint: the endpoint lists the REST
+		 * enabled global setting fields.
+		 *
+		 * @return array
+		 */
+		public function get_rest_enabled_setting_groups() {
+			if ( ! function_exists( 'acf_get_field_groups' ) ) {
+				return [];
+			}
+
+			return array_filter(
+				acf_get_field_groups(),
+				function ( $field_group ) {
+					return ( $field_group['active'] ?? false )
+						&& ( $field_group['show_in_rest'] ?? false )
+						&& $this->is_setting_group( $field_group );
+				}
+			);
+		}
+
+		/**
+		 * Check whether the field group is a setting group
+		 *
+		 * A setting group is the field group of an options page.
+		 *
+		 * @param array $field_group The field group.
+		 * @return boolean
+		 */
+		private function is_setting_group( $field_group ) {
+			foreach ( (array) ( $field_group['location'] ?? [] ) as $group ) {
+				if ( empty( $group ) ) {
+					continue;
+				}
+
+				foreach ( (array) $group as $rule ) {
+					if ( 'options_page' === ( $rule['param'] ?? '' ) && '==' === ( $rule['operator'] ?? '' ) ) {
+						return true;
+					}
+				}
+			}
+
+			return false;
+		}
+
+		/**
 		 * Register custom rest field
 		 *
 		 * @return void
 		 */
 		public function register_rest_field() {
+			// The ACF REST API switch: the `mfb_acf` field exposes the values
+			// of the ACF fields, so it may not be registered when the ACF REST
+			// API is switched off.
+			if ( function_exists( 'acf_get_setting' ) && ! acf_get_setting( 'rest_api_enabled' ) ) {
+				return;
+			}
+
 			$object_types = $this->the_plugin_instance->get_component( RestFields::class )->load_public_object_types();
 			if ( ! class_exists( \ACF_Rest_Request::class ) ) {
 				return;
@@ -174,6 +320,15 @@ if ( ! class_exists( ACFFields::class ) ) :
 						return isset( $field_type->show_in_rest ) && $field_type->show_in_rest;
 					}
 				);
+
+				// The filter of the ACF REST API: a field that the filter
+				// removes is not exposed.
+				$resource   = [
+					'type'     => $object_type,
+					'sub_type' => $acf_request->object_sub_type,
+					'id'       => $object_id,
+				];
+				$acf_fields = (array) apply_filters( 'acf/rest/get_fields', $acf_fields, $resource, $acf_request->http_method );
 
 				foreach ( $acf_fields as $field ) {
 					$value = acf_get_value( $post_id, $field );
@@ -288,9 +443,9 @@ if ( ! class_exists( ACFFields::class ) ) :
 				return apply_filters(
 					'meta_field_block_acf_field_format_value_for_rest',
 					[
-						'simple_value_formatted' => $simple_value_formatted,
-						'value_formatted'        => $value_formatted,
-						'value'                  => $raw_value,
+						'simple_value_formatted' => meta_field_block_sanitize_rest_value( $simple_value_formatted ),
+						'value_formatted'        => meta_field_block_sanitize_rest_value( $value_formatted ),
+						'value'                  => meta_field_block_sanitize_rest_value( $raw_value ),
 						'field'                  => $field,
 					],
 					$post_id
@@ -345,6 +500,16 @@ if ( ! class_exists( ACFFields::class ) ) :
 				}
 
 				if ( ! $field_object ) {
+					// The field name has to be the name of an ACF field: the
+					// raw meta value of an unknown field name is never
+					// readable.
+					if ( ! $this->is_acf_field_name( $field_name ) ) {
+						return [
+							'value' => '',
+							'field' => [],
+						];
+					}
+
 					// Get a dummy field.
 					$field_object = acf_get_valid_field(
 						array(
@@ -414,10 +579,51 @@ if ( ! class_exists( ACFFields::class ) ) :
 		}
 
 		/**
+		 * Check whether the field name is the name of an ACF field
+		 *
+		 * The ACF field type reads the value of an ACF field. A field name
+		 * that no ACF field defines is not an ACF field, so the raw meta
+		 * value of that name is never readable.
+		 *
+		 * The fields of the database and the fields of the field groups
+		 * that are registered in code are the ACF fields.
+		 *
+		 * @param string $field_name The field name.
+		 * @return boolean
+		 */
+		private function is_acf_field_name( $field_name ) {
+			if ( empty( $field_name ) ) {
+				return false;
+			}
+
+			// The fields of the database.
+			foreach ( $this->get_all_fields() as $field ) {
+				if ( ( $field['name'] ?? '' ) === $field_name ) {
+					return true;
+				}
+			}
+
+			// The fields of the field groups that are registered in code.
+			foreach ( acf_get_field_groups() as $field_group ) {
+				if ( empty( $field_group['key'] ) || ! acf_have_local_fields( $field_group['key'] ) ) {
+					continue;
+				}
+
+				foreach ( (array) acf_get_fields( $field_group ) as $field ) {
+					if ( ( $field['name'] ?? '' ) === $field_name ) {
+						return true;
+					}
+				}
+			}
+
+			return false;
+		}
+
+		/**
 		 * Get field key by name.
 		 *
 		 * @param string     $field_name
-		 * @param int/string $object_id
+		 * @param int|string $object_id
 		 *
 		 * @return boolean|string
 		 */
@@ -643,13 +849,7 @@ if ( ! class_exists( ACFFields::class ) ) :
 			$value_markup = array_filter(
 				array_map(
 					function ( $item ) {
-						if ( is_numeric( $item ) ) {
-							return $this->get_post_link( $item );
-						} elseif ( $item ) {
-							return sprintf( '<a class="post-link" href="%1$s">%1$s</a>', $item );
-						}
-
-						return '';
+						return $this->get_page_link( $item );
 					},
 					$value
 				)
@@ -745,18 +945,7 @@ if ( ! class_exists( ACFFields::class ) ) :
 			$term_array_markup = array_filter(
 				array_map(
 					function ( $term ) {
-						if ( $term ) {
-							$term_object = get_term( $term );
-							if ( $term_object && $term_object instanceof \WP_Term ) {
-								$term_link = get_term_link( $term_object );
-								if ( is_wp_error( $term_link ) ) {
-									return '';
-								}
-								return sprintf( '<a class="term-link" href="%1$s">%2$s</a>', $term_link, $term_object->name );
-							}
-						} else {
-							return '';
-						}
+						return $this->get_term_link( $term );
 					},
 					$term_array
 				)
@@ -800,28 +989,7 @@ if ( ! class_exists( ACFFields::class ) ) :
 			$user_array_markup = array_filter(
 				array_map(
 					function ( $user ) {
-						$user_id           = 0;
-						$user_display_name = '';
-
-						if ( is_object( $user ) ) {
-							$user_id           = $user->ID;
-							$user_display_name = $user->display_name ?? '';
-						} elseif ( is_numeric( $user ) ) {
-							$user_object = get_userdata( $user );
-							if ( $user_object ) {
-								$user_id           = $user_object->ID;
-								$user_display_name = $user_object->display_name ?? '';
-							}
-						} elseif ( is_array( $user ) ) {
-							$user_id           = $user['ID'] ?? 0;
-							$user_display_name = $user['display_name'] ?? '';
-						}
-
-						if ( $user_id && $user_display_name ) {
-							return sprintf( '<a class="user-link" href="%1$s">%2$s</a>', get_author_posts_url( $user_id ), $user_display_name );
-						}
-
-						return '';
+						return $this->get_user_link( $user );
 					},
 					is_array( $user_array ) ? $user_array : []
 				)
@@ -839,24 +1007,121 @@ if ( ! class_exists( ACFFields::class ) ) :
 		}
 
 		/**
+		 * Render a page-link value as a link
+		 *
+		 * The value of a page-link field is a post id or an url. An url that
+		 * belongs to a post is rendered as the link of that post, so the post
+		 * is only rendered when the visitor may read it.
+		 *
+		 * @param mixed $item The page-link value.
+		 * @return string
+		 */
+		private function get_page_link( $item ) {
+			if ( is_numeric( $item ) ) {
+				return $this->get_post_link( $item );
+			}
+
+			if ( is_array( $item ) ) {
+				if ( ! empty( $item['ID'] ) ) {
+					return $this->get_post_link( $item );
+				}
+
+				$item = $item['url'] ?? '';
+			}
+
+			if ( ! is_string( $item ) || ! $item ) {
+				return '';
+			}
+
+			$url = esc_url( $item );
+			if ( ! $url ) {
+				return '';
+			}
+
+			$post_id = url_to_postid( $url );
+			if ( $post_id ) {
+				return $this->get_post_link( $post_id );
+			}
+
+			return sprintf( '<a class="post-link" href="%1$s">%1$s</a>', $url );
+		}
+
+		/**
 		 * Render a post as link
 		 *
-		 * @param int|WP_Post $post
+		 * The post is only rendered when the visitor may read it: the title
+		 * and the url of a post that the visitor may not read are not
+		 * disclosed.
+		 *
+		 * @param int|WP_Post $post The post id or the post object.
 		 * @return string
 		 */
 		private function get_post_link( $post ) {
-			if ( $post ) {
-				$url = esc_url( get_permalink( $post ) );
-				if ( $url ) {
-					return sprintf(
-						'<a class="post-link" href="%1$s" rel="bookmark">%2$s</a>',
-						$url,
-						esc_html( get_the_title( $post ) )
-					);
-				}
+			$visibility  = $this->the_plugin_instance->get_component( MetaVisibility::class );
+			$post_object = $visibility->get_readable_post( $post );
+			if ( ! $post_object ) {
+				return '';
 			}
 
-			return '';
+			$url = esc_url( get_permalink( $post_object ) );
+			if ( ! $url ) {
+				return '';
+			}
+
+			return sprintf(
+				'<a class="post-link" href="%1$s" rel="bookmark">%2$s</a>',
+				$url,
+				esc_html( get_the_title( $post_object ) )
+			);
+		}
+
+		/**
+		 * Render a term as link
+		 *
+		 * The term is only rendered when the visitor may read it: the name and
+		 * the url of a term that the visitor may not read are not disclosed.
+		 *
+		 * @param int|WP_Term $term The term id or the term object.
+		 * @return string
+		 */
+		private function get_term_link( $term ) {
+			$visibility  = $this->the_plugin_instance->get_component( MetaVisibility::class );
+			$term_object = $visibility->get_readable_term( $term );
+			if ( ! $term_object ) {
+				return '';
+			}
+
+			$term_link = get_term_link( $term_object );
+			if ( is_wp_error( $term_link ) ) {
+				return '';
+			}
+
+			return sprintf( '<a class="term-link" href="%1$s">%2$s</a>', esc_url( $term_link ), esc_html( $term_object->name ) );
+		}
+
+		/**
+		 * Render a user as link
+		 *
+		 * The user is only rendered when the visitor may read it: the display
+		 * name and the author url of a user that the visitor may not read are
+		 * not disclosed.
+		 *
+		 * @param int|WP_User $user The user id or the user object.
+		 * @return string
+		 */
+		private function get_user_link( $user ) {
+			$visibility  = $this->the_plugin_instance->get_component( MetaVisibility::class );
+			$user_object = $visibility->get_readable_user( $user );
+			if ( ! $user_object ) {
+				return '';
+			}
+
+			$user_display_name = $user_object->display_name ?? '';
+			if ( ! $user_display_name ) {
+				return '';
+			}
+
+			return sprintf( '<a class="user-link" href="%1$s">%2$s</a>', esc_url( get_author_posts_url( $user_object->ID ) ), esc_html( $user_display_name ) );
 		}
 
 		/**

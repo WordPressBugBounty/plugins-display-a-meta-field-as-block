@@ -55,6 +55,17 @@ if ( ! class_exists( MBFields::class ) ) :
 		private $ignored_clone_fields = [ 'oembed', 'image', 'image_advanced', 'image_upload', 'image_single', 'video', 'post', 'taxonomy', 'taxonomy_advanced', 'user', 'checkbox', 'switch', 'checkbox_list', 'radio', 'select', 'select_advanced', 'button_group', 'autocomplete', 'image_select' ];
 
 		/**
+		 * The ids of the Meta Box fields that are hidden from the REST API.
+		 *
+		 * The ids are the same for every item of a REST response, so they are
+		 * collected once per request. Null when they have not been collected
+		 * yet.
+		 *
+		 * @var array|null
+		 */
+		private $hidden_meta_box_field_ids;
+
+		/**
 		 * Run main hooks
 		 *
 		 * @return void
@@ -63,11 +74,195 @@ if ( ! class_exists( MBFields::class ) ) :
 			// Get block content.
 			add_filter( '_meta_field_block_get_block_content_by_provider', [ $this, 'get_block_content' ], 10, 7 );
 
+			// Tell the access control which Meta Box fields are exposed to the REST API.
+			add_filter( 'meta_field_block_is_rest_visible', [ $this, 'is_rest_visible_field' ], 10, 5 );
+
 			// Register custom rest fields.
 			add_action( 'rest_api_init', [ $this, 'register_rest_field' ] );
 
 			// Format special fields for rest.
 			add_filter( '_mb_field_format_value_for_rest', [ $this, 'format_value_for_rest' ], 10, 5 );
+
+			// Remove the hidden fields from the native Meta Box REST field.
+			add_filter( 'rest_request_after_callbacks', [ $this, 'remove_hidden_fields_from_native_rest_field' ], 100, 3 );
+		}
+
+		/**
+		 * Remove the hidden fields from the native Meta Box REST field
+		 *
+		 * Meta Box exposes the values of its fields in the `meta_box` field of
+		 * the REST responses. The child fields of a group are part of the
+		 * value of the group, so a field with `hide_from_rest` is exposed when
+		 * it is a child field of a group.
+		 *
+		 * A single-object response carries the `meta_box` field at the top
+		 * level of the data, a collection response carries it on every item.
+		 * The registry of the Meta Box fields is only walked when the response
+		 * carries the field, and the hidden field ids are collected once per
+		 * request.
+		 *
+		 * @param \WP_REST_Response $response The REST response.
+		 * @param array             $handler  The route handler.
+		 * @param \WP_REST_Request  $request  The REST request.
+		 *
+		 * @return \WP_REST_Response
+		 */
+		public function remove_hidden_fields_from_native_rest_field( $response, $handler, $request ) {
+			if ( ! $response instanceof \WP_REST_Response ) {
+				return $response;
+			}
+
+			$data = $response->get_data();
+			if ( ! is_array( $data ) ) {
+				return $response;
+			}
+
+			if ( isset( $data['meta_box'] ) ) {
+				$data['meta_box'] = $this->get_meta_box_without_hidden_values( $data['meta_box'] );
+				$response->set_data( $data );
+
+				return $response;
+			}
+
+			// The items of a collection response.
+			foreach ( $data as $key => $item ) {
+				if ( ! is_array( $item ) || ! isset( $item['meta_box'] ) ) {
+					continue;
+				}
+
+				$data[ $key ]['meta_box'] = $this->get_meta_box_without_hidden_values( $item['meta_box'] );
+			}
+
+			$response->set_data( $data );
+
+			return $response;
+		}
+
+		/**
+		 * Get the `meta_box` values of one response item without the hidden fields
+		 *
+		 * @param mixed $meta_box The `meta_box` values of the item.
+		 * @return mixed
+		 */
+		private function get_meta_box_without_hidden_values( $meta_box ) {
+			if ( ! is_array( $meta_box ) ) {
+				return $meta_box;
+			}
+
+			$hidden_field_ids = $this->get_hidden_meta_box_field_ids();
+			if ( empty( $hidden_field_ids ) ) {
+				return $meta_box;
+			}
+
+			return $this->remove_hidden_meta_box_values( $meta_box, $hidden_field_ids );
+		}
+
+		/**
+		 * Get the ids of the Meta Box fields that are hidden from the REST API
+		 *
+		 * @return array
+		 */
+		private function get_hidden_meta_box_field_ids() {
+			if ( null !== $this->hidden_meta_box_field_ids ) {
+				return $this->hidden_meta_box_field_ids;
+			}
+
+			$this->hidden_meta_box_field_ids = [];
+			if ( ! function_exists( 'rwmb_get_registry' ) ) {
+				return $this->hidden_meta_box_field_ids;
+			}
+
+			$registry = rwmb_get_registry( 'meta_box' );
+			foreach ( $registry->all() as $meta_box ) {
+				$fields = $meta_box->meta_box['fields'] ?? [];
+				if ( is_array( $fields ) ) {
+					$this->collect_hidden_meta_box_field_ids( $fields, $this->hidden_meta_box_field_ids );
+				}
+			}
+
+			return $this->hidden_meta_box_field_ids;
+		}
+
+		/**
+		 * Collect the ids of the hidden Meta Box fields
+		 *
+		 * @param array $fields           The field definitions.
+		 * @param array $hidden_field_ids The hidden field ids, passed by reference.
+		 *
+		 * @return void
+		 */
+		private function collect_hidden_meta_box_field_ids( array $fields, array &$hidden_field_ids ) {
+			foreach ( $fields as $field ) {
+				if ( ! is_array( $field ) ) {
+					continue;
+				}
+
+				if ( ! empty( $field['hide_from_rest'] ) ) {
+					if ( ! empty( $field['id'] ) ) {
+						$hidden_field_ids[ $field['id'] ] = true;
+					}
+					continue;
+				}
+
+				if ( ! empty( $field['fields'] ) && is_array( $field['fields'] ) ) {
+					$this->collect_hidden_meta_box_field_ids( $field['fields'], $hidden_field_ids );
+				}
+			}
+		}
+
+		/**
+		 * Remove the hidden fields from the values of the native Meta Box field
+		 *
+		 * @param array $values           The values.
+		 * @param array $hidden_field_ids The hidden field ids.
+		 *
+		 * @return array
+		 */
+		private function remove_hidden_meta_box_values( array $values, array $hidden_field_ids ) {
+			foreach ( $values as $key => $value ) {
+				if ( is_string( $key ) && isset( $hidden_field_ids[ $key ] ) ) {
+					unset( $values[ $key ] );
+					continue;
+				}
+
+				if ( is_array( $value ) ) {
+					$values[ $key ] = $this->remove_hidden_meta_box_values( $value, $hidden_field_ids );
+				}
+			}
+
+			return $values;
+		}
+
+		/**
+		 * Check whether the Meta Box field is exposed to the REST API
+		 *
+		 * A field with `hide_from_rest` is not exposed to the REST API.
+		 * This is the same rule as the Meta Box REST API.
+		 *
+		 * @param mixed      $visible     The current answer.
+		 * @param string     $object_type Object type.
+		 * @param string     $field_name  Field name.
+		 * @param int|string $object_id   Object id.
+		 * @param array      $attributes  Block attributes.
+		 * @return boolean
+		 */
+		public function is_rest_visible_field( $visible, $object_type, $field_name, $object_id, $attributes ) {
+			// Only the Meta Box field type is handled here.
+			if ( 'mb' !== ( $attributes['fieldType'] ?? '' ) || ! function_exists( 'rwmb_get_field_settings' ) ) {
+				return $visible;
+			}
+
+			// Get the field.
+			$args  = $object_type ? [ 'object_type' => $object_type ] : '';
+			$field = rwmb_get_field_settings( $field_name, $args, $object_id );
+
+			// An unknown field name is never exposed to the REST API.
+			if ( ! $field ) {
+				return false;
+			}
+
+			// A field with hide_from_rest is not exposed to the REST API.
+			return empty( $field['hide_from_rest'] );
 		}
 
 		/**
@@ -205,37 +400,98 @@ if ( ! class_exists( MBFields::class ) ) :
 
 			unset( $value['_state'] );
 
-			if ( $field['clone'] ?? false ) {
-				foreach ( $value as $index => $value_item ) {
-					foreach ( $field['fields'] as $sub_index => $subfield ) {
-						if ( empty( $subfield['id'] ) || empty( $value_item[ $subfield['id'] ] ) ) {
-							continue;
-						}
-						$subvalue = $value_item[ $subfield['id'] ];
-						$subvalue = $this->normalize_value( $subfield, $value_item[ $subfield['id'] ], $args, $object_id );
+			if ( empty( $field['fields'] ) || ! is_array( $field['fields'] ) ) {
+				return $value;
+			}
 
-						// Update field.
-						$field['fields'][ $sub_index ] = $subfield;
-
-						// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
-						$value_item[ $subfield['id'] ] = apply_filters( '_mb_field_format_value_for_rest', $subvalue, $object_id, $subfield, $subvalue, $args );
+			// The child fields that are hidden from the REST API are never
+			// exposed: they are removed from the fields of the group and
+			// from the value of the group.
+			$hidden_subfield_ids = [];
+			foreach ( $field['fields'] as $index => $subfield ) {
+				if ( ! empty( $subfield['hide_from_rest'] ) ) {
+					if ( ! empty( $subfield['id'] ) ) {
+						$hidden_subfield_ids[] = $subfield['id'];
 					}
-					$value[ $index ] = $value_item;
+					unset( $field['fields'][ $index ] );
 				}
-			} else {
-				foreach ( $field['fields'] as $index => $subfield ) {
-					if ( empty( $subfield['id'] ) || empty( $value[ $subfield['id'] ] ) ) {
+			}
+
+			if ( $field['clone'] ?? false ) {
+				return $this->normalize_clone_group_value( $field, $value, $hidden_subfield_ids, $args, $object_id );
+			}
+
+			return $this->normalize_single_group_value( $field, $value, $hidden_subfield_ids, $args, $object_id );
+		}
+
+		/**
+		 * Normalize the value of a cloneable Meta Box group.
+		 *
+		 * @param array $field               The group field definition.
+		 * @param array $value               The values of the group.
+		 * @param array $hidden_subfield_ids The ids of the hidden child fields.
+		 * @param array $args                The additional arguments.
+		 * @param mixed $object_id           The object id.
+		 *
+		 * @return array
+		 */
+		private function normalize_clone_group_value( array &$field, array $value, array $hidden_subfield_ids, $args, $object_id ) {
+			foreach ( $value as $index => $value_item ) {
+				if ( ! is_array( $value_item ) ) {
+					continue;
+				}
+
+				foreach ( $hidden_subfield_ids as $hidden_subfield_id ) {
+					unset( $value_item[ $hidden_subfield_id ] );
+				}
+
+				foreach ( $field['fields'] as $sub_index => $subfield ) {
+					if ( empty( $subfield['id'] ) || empty( $value_item[ $subfield['id'] ] ) ) {
 						continue;
 					}
-					$subvalue = $value[ $subfield['id'] ];
-					$subvalue = $this->normalize_value( $subfield, $subvalue, $args, $object_id );
+					$subvalue = $value_item[ $subfield['id'] ];
+					$subvalue = $this->normalize_value( $subfield, $value_item[ $subfield['id'] ], $args, $object_id );
 
 					// Update field.
-					$field['fields'][ $index ] = $subfield;
+					$field['fields'][ $sub_index ] = $subfield;
 
 					// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
-					$value[ $subfield['id'] ] = apply_filters( '_mb_field_format_value_for_rest', $subvalue, $object_id, $subfield, $subvalue, $args );
+					$value_item[ $subfield['id'] ] = apply_filters( '_mb_field_format_value_for_rest', $subvalue, $object_id, $subfield, $subvalue, $args );
 				}
+				$value[ $index ] = $value_item;
+			}
+
+			return $value;
+		}
+
+		/**
+		 * Normalize the value of a Meta Box group that is not cloneable.
+		 *
+		 * @param array $field               The group field definition.
+		 * @param array $value               The value of the group.
+		 * @param array $hidden_subfield_ids The ids of the hidden child fields.
+		 * @param array $args                The additional arguments.
+		 * @param mixed $object_id           The object id.
+		 *
+		 * @return array
+		 */
+		private function normalize_single_group_value( array &$field, array $value, array $hidden_subfield_ids, $args, $object_id ) {
+			foreach ( $hidden_subfield_ids as $hidden_subfield_id ) {
+				unset( $value[ $hidden_subfield_id ] );
+			}
+
+			foreach ( $field['fields'] as $index => $subfield ) {
+				if ( empty( $subfield['id'] ) || empty( $value[ $subfield['id'] ] ) ) {
+					continue;
+				}
+				$subvalue = $value[ $subfield['id'] ];
+				$subvalue = $this->normalize_value( $subfield, $subvalue, $args, $object_id );
+
+				// Update field.
+				$field['fields'][ $index ] = $subfield;
+
+				// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
+				$value[ $subfield['id'] ] = apply_filters( '_mb_field_format_value_for_rest', $subvalue, $object_id, $subfield, $subvalue, $args );
 			}
 
 			return $value;
@@ -269,9 +525,9 @@ if ( ! class_exists( MBFields::class ) ) :
 			}
 
 			$rest_formatted_value = [
-				'simple_value_formatted' => $simple_value_formatted,
-				'value_formatted'        => $value_formatted,
-				'value'                  => $raw_value,
+				'simple_value_formatted' => meta_field_block_sanitize_rest_value( $simple_value_formatted ),
+				'value_formatted'        => meta_field_block_sanitize_rest_value( $value_formatted ),
+				'value'                  => meta_field_block_sanitize_rest_value( $raw_value ),
 				'field'                  => $field,
 			];
 
@@ -692,22 +948,79 @@ if ( ! class_exists( MBFields::class ) ) :
 		/**
 		 * Render a post as link
 		 *
-		 * @param int|WP_Post $post
+		 * The post is only rendered when the visitor may read it: the title
+		 * and the url of a post that the visitor may not read are not
+		 * disclosed.
+		 *
+		 * @param int|WP_Post $post The post id or the post object.
 		 * @return string
 		 */
 		private function get_post_link( $post ) {
-			if ( $post ) {
-				$url = esc_url( get_permalink( $post ) );
-				if ( $url ) {
-					return sprintf(
-						'<a class="post-link" href="%1$s" rel="bookmark">%2$s</a>',
-						$url,
-						esc_html( get_the_title( $post ) )
-					);
-				}
+			$visibility  = $this->the_plugin_instance->get_component( MetaVisibility::class );
+			$post_object = $visibility->get_readable_post( $post );
+			if ( ! $post_object ) {
+				return '';
 			}
 
-			return '';
+			$url = esc_url( get_permalink( $post_object ) );
+			if ( ! $url ) {
+				return '';
+			}
+
+			return sprintf(
+				'<a class="post-link" href="%1$s" rel="bookmark">%2$s</a>',
+				$url,
+				esc_html( get_the_title( $post_object ) )
+			);
+		}
+
+		/**
+		 * Render a term as link
+		 *
+		 * The term is only rendered when the visitor may read it: the name and
+		 * the url of a term that the visitor may not read are not disclosed.
+		 *
+		 * @param int|WP_Term $term The term id or the term object.
+		 * @return string
+		 */
+		private function get_term_link( $term ) {
+			$visibility  = $this->the_plugin_instance->get_component( MetaVisibility::class );
+			$term_object = $visibility->get_readable_term( $term );
+			if ( ! $term_object ) {
+				return '';
+			}
+
+			$term_link = get_term_link( $term_object );
+			if ( is_wp_error( $term_link ) ) {
+				return '';
+			}
+
+			return sprintf( '<a class="term-link" href="%1$s">%2$s</a>', esc_url( $term_link ), esc_html( $term_object->name ) );
+		}
+
+		/**
+		 * Render a user as link
+		 *
+		 * The user is only rendered when the visitor may read it: the display
+		 * name and the author url of a user that the visitor may not read are
+		 * not disclosed.
+		 *
+		 * @param int|WP_User $user The user id or the user object.
+		 * @return string
+		 */
+		private function get_user_link( $user ) {
+			$visibility  = $this->the_plugin_instance->get_component( MetaVisibility::class );
+			$user_object = $visibility->get_readable_user( $user );
+			if ( ! $user_object ) {
+				return '';
+			}
+
+			$user_display_name = $user_object->display_name ?? '';
+			if ( ! $user_display_name ) {
+				return '';
+			}
+
+			return sprintf( '<a class="user-link" href="%1$s">%2$s</a>', esc_url( get_author_posts_url( $user_object->ID ) ), esc_html( $user_display_name ) );
 		}
 
 		/**
@@ -744,19 +1057,7 @@ if ( ! class_exists( MBFields::class ) ) :
 			$term_array_markup = array_filter(
 				array_map(
 					function ( $term ) {
-						if ( $term ) {
-							$term_object = get_term( $term );
-							if ( $term_object && $term_object instanceof \WP_Term ) {
-								$term_link = get_term_link( $term_object );
-								if ( is_wp_error( $term_link ) ) {
-									return '';
-								}
-
-								return sprintf( '<a class="term-link" href="%1$s">%2$s</a>', $term_link, $term_object->name );
-							}
-						} else {
-							return '';
-						}
+						return $this->get_term_link( $term );
 					},
 					$term_array
 				)
@@ -804,29 +1105,7 @@ if ( ! class_exists( MBFields::class ) ) :
 			$user_array_markup = array_filter(
 				array_map(
 					function ( $user ) {
-						$user_link         = '';
-						$user_id           = 0;
-						$user_display_name = '';
-
-						if ( is_object( $user ) ) {
-							$user_id           = $user->ID;
-							$user_display_name = $user->display_name ?? '';
-						} elseif ( is_numeric( $user ) ) {
-							$user_object = get_userdata( $user );
-							if ( $user_object ) {
-								$user_id           = $user_object->ID;
-								$user_display_name = $user_object->display_name ?? '';
-							}
-						} elseif ( is_array( $user ) ) {
-							$user_id           = $user['ID'] ?? 0;
-							$user_display_name = $user['display_name'] ?? '';
-						}
-
-						if ( $user_id && $user_display_name ) {
-							return sprintf( '<a class="user-link" href="%1$s">%2$s</a>', get_author_posts_url( $user_id ), $user_display_name );
-						}
-
-						return '';
+						return $this->get_user_link( $user );
 					},
 					is_array( $user_array ) ? $user_array : []
 				)

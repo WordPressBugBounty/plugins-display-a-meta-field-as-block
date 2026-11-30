@@ -6,7 +6,7 @@
  * Description:       A single block to display custom fields in the Block Editor. It supports ACF, MetaBox, WooCommerce, meta, rest field, shortcode and more.
  * Requires at least: 6.9
  * Requires PHP:      8.0
- * Version:           1.6.2
+ * Version:           1.6.3
  * Author:            Phi Phan
  * Author URI:        https://metafieldblock.com?utm_source=MFB&utm_campaign=MFB+visit+site&utm_medium=link&utm_content=Author+URI
  * License:           GPL-3.0
@@ -35,7 +35,7 @@ if ( !class_exists( MetaFieldBlock::class ) ) {
          *
          * @var String
          */
-        protected $version = '1.6.2';
+        protected $version = '1.6.3';
 
         /**
          * Components
@@ -188,6 +188,11 @@ if ( !class_exists( MetaFieldBlock::class ) ) {
             if ( empty( $field_name ) ) {
                 return '';
             }
+            // The option field type is only valid with the option meta type.
+            // Otherwise the block would read an arbitrary object meta value.
+            if ( !meta_field_block_is_valid_field_type( $attributes ) ) {
+                return '';
+            }
             // Get object type.
             $object_type = $this->get_object_type( $field_name, $attributes, $block );
             // Get object id.
@@ -196,54 +201,54 @@ if ( !class_exists( MetaFieldBlock::class ) ) {
             $field_type = $attributes['fieldType'] ?? 'rest_field';
             // Is dynamic block?
             $is_dynamic_block = $this->is_dynamic_block( $attributes );
-            if ( $is_dynamic_block ) {
-                if ( in_array( $field_type, [
-                    'meta',
-                    'dynamic',
-                    'rest_field',
-                    'option'
-                ], true ) ) {
-                    if ( in_array( $object_type, ['post', 'term', 'user'], true ) ) {
-                        $get_meta_callback = "get_{$object_type}_meta";
-                        $content = $get_meta_callback( $object_id, $field_name, true );
-                    } else {
-                        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
-                        $content = apply_filters(
-                            '_meta_field_block_get_field_value_other_type',
-                            $content,
-                            $field_name,
-                            $object_id,
-                            $object_type,
-                            $attributes,
-                            $block
-                        );
-                    }
-                    // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
-                    $content = apply_filters(
-                        '_meta_field_block_get_field_value',
-                        $content,
-                        $field_name,
-                        $object_id,
-                        $object_type,
-                        $attributes,
-                        $block
-                    );
-                } else {
-                    // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
-                    $content = apply_filters(
-                        '_meta_field_block_get_block_content_by_provider',
-                        $content,
-                        $field_name,
-                        $field_type,
-                        $object_id,
-                        $object_type,
-                        $attributes,
-                        $block
-                    );
-                }
-            } else {
+            // Get the block content.
+            $content = $this->get_block_content(
+                $content,
+                $field_type,
+                $field_name,
+                $object_id,
+                $object_type,
+                $attributes,
+                $block,
+                $is_dynamic_block
+            );
+            // Get the block markup.
+            return meta_field_block_get_block_markup(
+                $content,
+                $attributes,
+                $block,
+                $object_id,
+                $object_type,
+                $is_dynamic_block
+            );
+        }
+
+        /**
+         * Get the content of the block
+         *
+         * @param  string   $content          Block default content.
+         * @param  string   $field_type       Field type.
+         * @param  string   $field_name       Field name.
+         * @param  int      $object_id        Object id.
+         * @param  string   $object_type      Object type.
+         * @param  array    $attributes       Block attributes.
+         * @param  WP_Block $block            Block instance.
+         * @param  boolean  $is_dynamic_block Is dynamic block.
+         * @return string   Returns the content of the block.
+         */
+        private function get_block_content(
+            $content,
+            $field_type,
+            $field_name,
+            $object_id,
+            $object_type,
+            $attributes,
+            $block,
+            $is_dynamic_block
+        ) {
+            if ( !$is_dynamic_block ) {
                 // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
-                $content = apply_filters(
+                return apply_filters(
                     '_meta_field_block_render_static_block',
                     $content,
                     $field_name,
@@ -253,14 +258,59 @@ if ( !class_exists( MetaFieldBlock::class ) ) {
                     $block
                 );
             }
-            // Get the block markup.
-            return meta_field_block_get_block_markup(
+            if ( !in_array( $field_type, [
+                'meta',
+                'dynamic',
+                'rest_field',
+                'option'
+            ], true ) ) {
+                // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
+                return apply_filters(
+                    '_meta_field_block_get_block_content_by_provider',
+                    $content,
+                    $field_name,
+                    $field_type,
+                    $object_id,
+                    $object_type,
+                    $attributes,
+                    $block
+                );
+            }
+            // A shortcode-shaped field name is handled by the shortcode, not by
+            // the meta table. The raw metadata is never read for it: the
+            // metadata is attacker controlled. The other field types do not
+            // resolve shortcodes, they read the meta table as usual and their
+            // value is sanitized.
+            $is_shortcode_field = 'dynamic' === $field_type && meta_field_block_is_shortcode_field_name( $field_name );
+            if ( !$is_shortcode_field ) {
+                if ( in_array( $field_type, ['meta', 'dynamic'], true ) && in_array( $object_type, ['post', 'term', 'user'], true ) ) {
+                    // Only the raw meta field types read the meta table. The
+                    // REST fields come from the REST response and the option
+                    // fields come from the settings API.
+                    $get_meta_callback = "get_{$object_type}_meta";
+                    $content = $get_meta_callback( $object_id, $field_name, true );
+                } elseif ( !in_array( $object_type, ['post', 'term', 'user'], true ) ) {
+                    // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
+                    $content = apply_filters(
+                        '_meta_field_block_get_field_value_other_type',
+                        $content,
+                        $field_name,
+                        $object_id,
+                        $object_type,
+                        $attributes,
+                        $block
+                    );
+                }
+            }
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
+            return apply_filters(
+                '_meta_field_block_get_field_value',
                 $content,
-                $attributes,
-                $block,
+                $field_name,
                 $object_id,
                 $object_type,
-                $is_dynamic_block
+                $attributes,
+                $block
             );
         }
 
@@ -276,6 +326,18 @@ if ( !class_exists( MetaFieldBlock::class ) ) {
             // Get object type from meta type.
             $object_type = $attributes['metaType'] ?? '';
             if ( !$object_type ) {
+                // Get the kind of the current loop context. It is empty when
+                // the block is not inside a loop.
+                $kind = $this->get_loop_context_kind();
+                // The archive context is part of the cache key: a taxonomy
+                // archive resolves to the `term` object type, an author archive
+                // to the `user` object type.
+                $archive_type = $this->get_archive_object_type();
+                // The context of the resolved object type is part of the cache
+                // key. Without it, the object type of one request is used in
+                // another request and the block reads the value of the wrong
+                // object.
+                $context_type = ( $kind ? 'loop_' . $kind : 'archive_' . $archive_type );
                 // Cache key.
                 $cache_key = 'object_type';
                 // Get from the cache.
@@ -283,25 +345,14 @@ if ( !class_exists( MetaFieldBlock::class ) ) {
                 if ( false === $cache_data ) {
                     $cache_data = [];
                 }
-                // Get loop context handler.
-                $loop_context_handler = $this->get_component( LoopContext::class );
-                // Get loop context queue.
-                $loop_contexts = $loop_context_handler->get_loop_contexts();
-                $loop_context = ( !empty( $loop_contexts ) ? end( $loop_contexts ) : '' );
-                $taxonomy_loop_blocks = $loop_context_handler->get_taxonomy_query_blocks();
-                $kind = ( $loop_context && in_array( $loop_context, $taxonomy_loop_blocks, true ) ? 'term' : 'post' );
-                $field_name_cache_key = $kind . '_' . $field_name;
+                $field_name_cache_key = $context_type . '_' . $field_name;
                 if ( isset( $cache_data[$field_name_cache_key] ) ) {
                     $object_type = $cache_data[$field_name_cache_key];
                 } else {
-                    if ( $loop_context ) {
+                    if ( $kind ) {
                         $object_type = $kind;
-                    } elseif ( is_category() || is_tag() || is_tax() ) {
-                        $object_type = 'term';
-                    } elseif ( is_author() ) {
-                        $object_type = 'user';
                     } else {
-                        $object_type = 'post';
+                        $object_type = $archive_type;
                     }
                     // Update cache.
                     $cache_data[$field_name_cache_key] = $object_type;
@@ -315,6 +366,41 @@ if ( !class_exists( MetaFieldBlock::class ) ) {
                 $attributes,
                 $block
             );
+        }
+
+        /**
+         * Get the kind of the current loop context
+         *
+         * The kind is empty when the block is not inside a loop.
+         *
+         * @return string
+         */
+        private function get_loop_context_kind() {
+            // Get loop context handler.
+            $loop_context_handler = $this->get_component( LoopContext::class );
+            // Get loop context queue.
+            $loop_contexts = $loop_context_handler->get_loop_contexts();
+            $loop_context = ( !empty( $loop_contexts ) ? end( $loop_contexts ) : '' );
+            if ( !$loop_context ) {
+                return '';
+            }
+            $taxonomy_loop_blocks = $loop_context_handler->get_taxonomy_query_blocks();
+            return ( in_array( $loop_context, $taxonomy_loop_blocks, true ) ? 'term' : 'post' );
+        }
+
+        /**
+         * Get the object type of the archive context
+         *
+         * @return string
+         */
+        private function get_archive_object_type() {
+            if ( is_category() || is_tag() || is_tax() ) {
+                return 'term';
+            }
+            if ( is_author() ) {
+                return 'user';
+            }
+            return 'post';
         }
 
         /**

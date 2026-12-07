@@ -5,7 +5,7 @@ Tags:              custom field, meta field, ACF, block, ACF field
 Requires PHP:      8.0
 Requires at least: 6.9
 Tested up to:      7.2
-Stable tag:        1.6.3
+Stable tag:        1.6.4
 License:           GPL-3.0
 License URI:       https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -418,6 +418,13 @@ If you don't want to sanitize the content at all, use this hook `apply_filters( 
 4. Enable `Show in REST API` ACF setting
 
 == Changelog ==
+
+= 1.6.4 =
+*Release Date - 07 December 2026*
+
+* Fixed    - Restored the `meta_field_block_get_acf_field` filter for an ACF field name that no field group defines. The filter runs with an empty value, so a filter-only value renders again, while the raw meta value stays unreadable.
+* Fixed    - Flushed the ACF field list cache when an ACF field is saved, so a field added after the cache is filled renders on the next request.
+* Fixed    - Ran the `meta_field_block_get_mb_field` filter for a Meta Box field name that no field group defines, with an empty value, while the raw meta value stays unreadable.
 
 = 1.6.3 =
 *Release Date - 30 November 2026*

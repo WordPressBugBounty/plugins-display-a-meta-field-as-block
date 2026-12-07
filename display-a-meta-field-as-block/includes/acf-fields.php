@@ -500,17 +500,9 @@ if ( ! class_exists( ACFFields::class ) ) :
 				}
 
 				if ( ! $field_object ) {
-					// The field name has to be the name of an ACF field: the
-					// raw meta value of an unknown field name is never
-					// readable.
-					if ( ! $this->is_acf_field_name( $field_name ) ) {
-						return [
-							'value' => '',
-							'field' => [],
-						];
-					}
-
-					// Get a dummy field.
+					// Get a dummy field. The field name is kept so the
+					// `meta_field_block_get_acf_field` filter still runs for a
+					// field name that no ACF field defines.
 					$field_object = acf_get_valid_field(
 						array(
 							'name' => $field_name,
@@ -519,8 +511,14 @@ if ( ! class_exists( ACFFields::class ) ) :
 						)
 					);
 
-					// Get value for field.
-					$field_object['value'] = acf_get_value( $object_id_with_type, $field_object );
+					if ( $this->is_acf_field_name( $field_name ) ) {
+						// Get value for field.
+						$field_object['value'] = acf_get_value( $object_id_with_type, $field_object );
+					} else {
+						// The raw meta value of an unknown field name is never
+						// readable.
+						$field_object['value'] = '';
+					}
 				}
 			}
 
@@ -1411,10 +1409,12 @@ if ( ! class_exists( ACFFields::class ) ) :
 		 * @return void
 		 */
 		public function flush_acf_cache( $post_id, $post ) {
-			if ( 'acf-field-group' === $post->post_type ) {
-				wp_cache_delete( 'field_key', 'mfb' );
-				wp_cache_delete( 'get_all_acf_fields', 'mfb' );
+			if ( ! in_array( $post->post_type, array( 'acf-field', 'acf-field-group' ), true ) ) {
+				return;
 			}
+
+			wp_cache_delete( 'field_key', 'mfb' );
+			wp_cache_delete( 'get_all_acf_fields', 'mfb' );
 		}
 
 		/**

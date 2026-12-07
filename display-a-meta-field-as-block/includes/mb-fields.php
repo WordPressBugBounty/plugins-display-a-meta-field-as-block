@@ -555,9 +555,29 @@ if ( ! class_exists( MBFields::class ) ) :
 
 			// There is no valid field.
 			if ( ! $field ) {
-				return [
+				// Get a dummy field. The id and the name are kept so the
+				// `meta_field_block_get_mb_field` filter runs for a field name
+				// that no Meta Box field defines.
+				$field = [
+					'id'    => $field_name,
+					'name'  => $field_name,
+					'type'  => '',
 					'value' => '',
-					'field' => [],
+				];
+
+				return [
+					'value' => $this->render_field(
+						'',
+						$object_id,
+						$field,
+						'',
+						$object_type,
+						[
+							'attributes' => $attributes,
+							'block'      => $block,
+						]
+					),
+					'field' => $field,
 				];
 			}
 
